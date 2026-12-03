@@ -484,4 +484,54 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun `license manager validates, rejects tampered keys, and enforces all 6 plan durations`() {
+        val plans = com.example.license.LicenseDuration.entries
+        assertEquals(listOf("10 Mins", "20 Mins", "7 Days", "15 Days", "30 Days", "Lifetime"), plans.map { it.label })
+
+        val now = 1_700_000_000_000L
+        plans.forEach { plan ->
+            val key = com.example.license.LicenseManager.generateKey(plan, issuedAtMs = now)
+            assertEquals(plan, com.example.license.LicenseManager.parseDuration(key))
+
+            val active = com.example.license.LicenseManager.validateKey(key, activatedAtMs = now, nowMs = now + 5_000L)
+            assertTrue("Expected ${plan.label} key active shortly after activation", active.isValid)
+            assertFalse(active.isExpired)
+
+            val durationMs = plan.durationMs
+            if (durationMs != null) {
+                val expired = com.example.license.LicenseManager.validateKey(key, activatedAtMs = now, nowMs = now + durationMs)
+                assertFalse("Expected ${plan.label} key expired at boundary", expired.isValid)
+                assertTrue(expired.isExpired)
+            } else {
+                val farFuture = com.example.license.LicenseManager.validateKey(key, activatedAtMs = now, nowMs = now + 3650L * 86_400_000L)
+                assertTrue("Lifetime key must remain valid indefinitely", farFuture.isValid)
+            }
+
+            // Tampering one character in signature must fail validation
+            val tampered = key.dropLast(1) + if (key.last() == 'A') 'B' else 'A'
+            assertNull(com.example.license.LicenseManager.parseDuration(tampered))
+            val tamperedStatus = com.example.license.LicenseManager.validateKey(tampered, activatedAtMs = now, nowMs = now)
+            assertFalse(tamperedStatus.isValid)
+        }
+    }
+
+    @Test
+    fun `llsz domain tempmail generator and canada fallback numbers follow expected formats`() {
+        val client = TempMailClient()
+        val llszEmails = (1..25).map { client.createLlszEmailAddress() }
+        llszEmails.forEach { email ->
+            assertTrue("Expected @llsz.xyz suffix: $email", email.endsWith("@${TempMailClient.LLSZ_DOMAIN}"))
+            assertTrue(email.substringBefore("@").length >= 8)
+        }
+        assertEquals(25, llszEmails.toSet().size)
+
+        repeat(20) {
+            val caPhone = Country2Fa.CA.generatePhone()
+            assertEquals(10, caPhone.length)
+            assertTrue(caPhone.all { it.isDigit() })
+            assertEquals("+1", Country2Fa.CA.dialCode)
+        }
+    }
 }

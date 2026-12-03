@@ -82,6 +82,7 @@ import com.example.R
 import com.example.automation.TabThreadPool
 import com.example.automation.ViewportConfig
 import com.example.automation.WebViewLifecycleManager
+import com.example.license.LicenseStatus
 import com.example.model.Country2Fa
 import com.example.model.RunnerTabUiState
 import com.example.model.TelegramChannelConfig
@@ -89,6 +90,7 @@ import com.example.ui.components.TopTelegramChannelBar
 import com.example.ui.theme.AmberBright
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberSecondary
+import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.CyanBright
 import com.example.ui.theme.CyanContainer
@@ -122,8 +124,6 @@ private class TabWebContainer(
     var onToggleFocusPane: (() -> Unit)? = null
 
     val webSlot: FrameLayout
-    private val loadingVeil: LinearLayout
-    private val loadingLabel: TextView
     private val statusDot: View
     private val titleView: TextView
     private val countPill: TextView
@@ -259,47 +259,12 @@ private class TabWebContainer(
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dpPx(1f))
         }
 
-        loadingLabel = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(AndroidColor.parseColor("#CBD5E1"))
-            gravity = Gravity.CENTER
-            maxLines = 2
-            setPadding(context.dpPx(12f), 0, context.dpPx(12f), 0)
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            text = "Connecting..."
-        }
-        loadingVeil = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(AndroidColor.parseColor("#070D1A"))
-            visibility = View.GONE
-            isClickable = false
-            isFocusable = false
-            val bar = android.widget.ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
-                isIndeterminate = true
-                layoutParams = LayoutParams(context.dpPx(20f), context.dpPx(20f)).apply {
-                    bottomMargin = context.dpPx(6f)
-                }
-            }
-            addView(bar)
-            addView(loadingLabel)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-
         webSlot = FrameLayout(context).apply {
             setBackgroundColor(AndroidColor.parseColor("#070D1A"))
             clipToOutline = false
             clipChildren = true
             clipToPadding = true
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            addView(loadingVeil)
             addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
                 val newW = right - left
                 val newH = bottom - top
@@ -467,23 +432,19 @@ private class TabWebContainer(
             splitScaleActive = isSplitView
         }
 
-        val urlLower = tab.currentWebUrl.trim().lowercase()
-        val waitingInitialPaint = tab.isRunning &&
-            (urlLower.isEmpty() || urlLower == "about:blank" || urlLower.startsWith("https://localhost/"))
-        if (waitingInitialPaint) {
-            loadingLabel.text = tab.currentStep.label
-            if (loadingVeil.visibility != View.VISIBLE) {
-                loadingVeil.visibility = View.VISIBLE
-                loadingVeil.bringToFront()
-            }
-        } else if (loadingVeil.visibility != View.GONE) {
-            loadingVeil.visibility = View.GONE
-        }
-
         lastIsRunning = tab.isRunning
         lastHasError = hasError
         lastIsSelected = isSelected
         lastIsSplitView = isSplitView
+    }
+
+    override fun onDetachedFromWindow() {
+        webSlot.removeCallbacks(pendingScaleSync)
+        onSelectPane = null
+        onToggleRunPane = null
+        onWipePane = null
+        onToggleFocusPane = null
+        super.onDetachedFromWindow()
     }
 
     private fun colorMix(color: Int, alphaFraction: Float): Int {
@@ -659,6 +620,10 @@ fun RunnerScreen(
     onStopAll: () -> Unit,
     onWipeTab: (Int) -> Unit,
     onClearTabLogs: (Int) -> Unit,
+    licenseStatus: LicenseStatus = LicenseStatus(isValid = false),
+    licenseNotice: Pair<String, Boolean>? = null,
+    onOpenLicense: () -> Unit = {},
+    onDismissLicenseNotice: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val safeIndex = activeTabIndex.coerceIn(0, (tabStates.size - 1).coerceAtLeast(0))
@@ -1031,6 +996,45 @@ fun RunnerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        // License status quick pill
+                        val licValid = licenseStatus.isValid
+                        Surface(
+                            color = if (licValid) EmeraldContainer.copy(alpha = 0.65f) else CrimsonContainer.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(
+                                    1.dp,
+                                    if (licValid) EmeraldPrimary.copy(alpha = 0.5f) else CrimsonError.copy(alpha = 0.55f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onOpenLicense() }
+                                .padding(horizontal = 7.dp)
+                                .testTag("runner_license_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.VpnKey,
+                                    contentDescription = "Manage license key",
+                                    tint = if (licValid) EmeraldBright else Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (licValid) {
+                                        licenseStatus.duration?.code ?: "OK"
+                                    } else {
+                                        "Key"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (licValid) EmeraldBright else Color(0xFFFCA5A5)
+                                )
+                            }
+                        }
+
                         // Active Extensions Quick Pill (works across all 4 tabs)
                         Surface(
                             color = if (activeExtensionCount > 0) VioletContainer.copy(alpha = 0.72f) else MidnightDeep.copy(alpha = 0.65f),
@@ -1346,6 +1350,53 @@ fun RunnerScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if (licenseNotice != null && licenseNotice.second) {
+            Surface(
+                color = CrimsonContainer.copy(alpha = 0.75f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .border(1.dp, CrimsonError.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                    .testTag("runner_license_notice")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = licenseNotice.first,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFEE2E2),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            onDismissLicenseNotice()
+                            onOpenLicense()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Activate", color = CyanBright, fontWeight = FontWeight.Bold)
+                    }
+                    IconButton(
+                        onClick = onDismissLicenseNotice,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Close,
+                            contentDescription = "Dismiss",
+                            tint = Color(0xFFFEE2E2),
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                 }
             }

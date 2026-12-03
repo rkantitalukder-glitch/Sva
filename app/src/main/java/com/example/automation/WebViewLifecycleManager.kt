@@ -93,7 +93,7 @@ object WebViewLifecycleManager {
         runCatching { wv.setInitialScale(0) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
-                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

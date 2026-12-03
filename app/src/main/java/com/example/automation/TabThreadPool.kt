@@ -17,39 +17,51 @@ import java.util.concurrent.atomic.AtomicInteger
  * safely onto the Main looper.
  */
 class TabThreadPool(
-    tabCount: Int = DEFAULT_POOL_SIZE
+    private val tabCount: Int = DEFAULT_POOL_SIZE
 ) {
+    private val safeTabCount = tabCount.coerceAtLeast(1)
     private val threadSeq = AtomicInteger(1)
-    private val executor: ExecutorService = Executors.newFixedThreadPool(
-        tabCount.coerceAtLeast(1),
-        ThreadFactory { runnable ->
-            Thread(runnable, "AutoTask-TabPool-${threadSeq.getAndIncrement()}").apply {
+
+    private val perTabExecutors: List<ExecutorService> = List(safeTabCount) { tabIdx ->
+        Executors.newSingleThreadExecutor { runnable ->
+            val seq = threadSeq.getAndIncrement()
+            Thread(runnable, "AutoTask-TabPool-${tabIdx + 1}-$seq").apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY
             }
         }
-    )
+    }
 
-    private val coroutineDispatcher: ExecutorCoroutineDispatcher = executor.asCoroutineDispatcher()
+    private val perTabDispatchers: List<ExecutorCoroutineDispatcher> =
+        perTabExecutors.map { it.asCoroutineDispatcher() }
 
     val dispatcher: CoroutineDispatcher
-        get() = coroutineDispatcher
+        get() = perTabDispatchers[0]
+
+    fun dispatcherForTab(tabIndex: Int): CoroutineDispatcher =
+        perTabDispatchers[tabIndex.coerceIn(0, perTabDispatchers.lastIndex)]
 
     @Volatile
     private var isShutdown = false
 
-    fun isActive(): Boolean = !isShutdown && !executor.isShutdown
+    fun isActive(): Boolean = !isShutdown && perTabExecutors.none { it.isShutdown }
 
     fun executeBackground(task: Runnable) {
         if (!isActive()) return
-        runCatching { executor.execute(task) }
+        runCatching { perTabExecutors[0].execute(task) }
+    }
+
+    fun executeForTab(tabIndex: Int, task: Runnable) {
+        if (!isActive()) return
+        val idx = tabIndex.coerceIn(0, perTabExecutors.lastIndex)
+        runCatching { perTabExecutors[idx].execute(task) }
     }
 
     fun shutdown() {
         if (isShutdown) return
         isShutdown = true
-        runCatching { coroutineDispatcher.close() }
-        runCatching { executor.shutdownNow() }
+        perTabDispatchers.forEach { d -> runCatching { d.close() } }
+        perTabExecutors.forEach { ex -> runCatching { ex.shutdownNow() } }
     }
 
     companion object {

@@ -31,6 +31,7 @@ class TempMailClient(
 ) {
     companion object {
         private const val BASE_URL = "https://tempmail.plus"
+        const val LLSZ_DOMAIN = "llsz.xyz"
         private val DOMAINS = listOf(
             "mailto.plus",
             "fexpost.com",
@@ -179,6 +180,41 @@ class TempMailClient(
         if (raw == JSONObject.NULL) return null
         val s = raw.toString().trim()
         return s.ifEmpty { null }
+    }
+
+    fun createLlszEmailAddress(): String = synchronized(stateLock) {
+        var candidate = "${createRandomUsername()}@$LLSZ_DOMAIN"
+        var guard = 0
+        while (usedEmailsInSession.contains(candidate.lowercase()) && guard < 12) {
+            candidate = "${createRandomUsername()}@$LLSZ_DOMAIN"
+            guard++
+        }
+        usedEmailsInSession.add(candidate.lowercase())
+        candidate
+    }
+
+    suspend fun generateLlszPreferredEmail(isAborted: () -> Boolean = { false }): TempMailSession {
+        val email = createLlszEmailAddress()
+        val token = ""
+        try {
+            val url = "$BASE_URL/api/mails?email=${enc(email)}&limit=20&epin=${enc(token)}"
+            val raw = fetchJsonWithRetry(url, token, 1, isAborted)
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("{")) {
+                val obj = JSONObject(trimmed)
+                if (obj.has("result") && !obj.optBoolean("result", true)) {
+                    val errMsg = obj.optJSONObject("err")?.optString("msg")
+                        ?: "TempMail Plus error for $LLSZ_DOMAIN"
+                    throw IllegalStateException(errMsg)
+                }
+            }
+            return TempMailSession(email = email, token = token, hiddenEmail = "")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Fall back cleanly if the upstream provider rejects the custom domain
+            return generateRandomEmail(isAborted)
+        }
     }
 
     suspend fun generateRandomEmail(isAborted: () -> Boolean = { false }): TempMailSession {

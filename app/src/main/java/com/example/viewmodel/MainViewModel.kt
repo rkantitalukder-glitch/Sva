@@ -17,6 +17,10 @@ import com.example.data.LocalAccountStore
 import com.example.data.TelegramConfigRepository
 import com.example.extensions.ExtensionManager
 import com.example.extensions.InstalledExtension
+import com.example.license.LicenseDuration
+import com.example.license.LicenseManager
+import com.example.license.LicenseStatus
+import com.example.license.StoredLicenseRecord
 import com.example.model.AutomationLogEntry
 import com.example.model.AutomationStep
 import com.example.model.Country2Fa
@@ -32,9 +36,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -88,7 +94,7 @@ class MainViewModel(
                 }
             },
             onRequestWebViewRebuild = { requestWebViewRebuild(idx) },
-            tabDispatcher = tabThreadPool.dispatcher
+            tabDispatcher = tabThreadPool.dispatcherForTab(idx)
         )
     }
 
@@ -125,6 +131,34 @@ class MainViewModel(
     private val _isImportingExtension = MutableStateFlow(false)
     val isImportingExtension: StateFlow<Boolean> = _isImportingExtension.asStateFlow()
 
+    private val _activeLicenseRecord = MutableStateFlow(StoredLicenseRecord())
+    private val _generatedLicenseKey = MutableStateFlow<String?>(null)
+    val generatedLicenseKey: StateFlow<String?> = _generatedLicenseKey.asStateFlow()
+
+    private val _licenseNotice = MutableStateFlow<Pair<String, Boolean>?>(null)
+    val licenseNotice: StateFlow<Pair<String, Boolean>?> = _licenseNotice.asStateFlow()
+
+    private val licenseTickerMs = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(1_000L)
+        }
+    }
+
+    val licenseStatus: StateFlow<LicenseStatus> = combine(
+        _activeLicenseRecord,
+        licenseTickerMs
+    ) { record, nowMs ->
+        evaluateLicenseRecord(record, nowMs)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        LicenseStatus(isValid = false, errorMessage = "Activate a valid license key to unlock automation.")
+    )
+
+    @Volatile
+    private var hasLocalLicenseOverride = false
+
     init {
         viewModelScope.launch {
             extensionManager.ensureDefaultExtensionsSeeded()
@@ -134,6 +168,108 @@ class MainViewModel(
                 engines.forEach { it.refreshExtensionScripts() }
             }
         }
+        viewModelScope.launch {
+            localAccountStore.activeLicenseRecord
+                .catch { /* preserve current memory state on read error */ }
+                .collect { persisted ->
+                    val current = _activeLicenseRecord.value
+                    if (!hasLocalLicenseOverride) {
+                        _activeLicenseRecord.value = persisted
+                    } else if (persisted.key == current.key && persisted.history.size >= current.history.size) {
+                        _activeLicenseRecord.value = persisted
+                    }
+                }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val status = currentLicenseStatus()
+                if (!status.isValid && anyTabRunning.value) {
+                    stopAllTabs()
+                    val msg = status.errorMessage ?: "License expired — automation stopped."
+                    _licenseNotice.value = msg to true
+                    appendTabLog(_activeTabIndex.value, msg, isError = true)
+                }
+            }
+        }
+    }
+
+    private fun evaluateLicenseRecord(
+        record: StoredLicenseRecord,
+        nowMs: Long = System.currentTimeMillis()
+    ): LicenseStatus {
+        if (record.key.isBlank()) {
+            return LicenseStatus(
+                isValid = false,
+                isExpired = false,
+                errorMessage = "Activate a valid license key to unlock automation."
+            )
+        }
+        val firstActivated = record.history[record.key] ?: record.activatedAtMs
+        return LicenseManager.validateKey(record.key, firstActivated, nowMs)
+    }
+
+    fun currentLicenseStatus(nowMs: Long = System.currentTimeMillis()): LicenseStatus =
+        evaluateLicenseRecord(_activeLicenseRecord.value, nowMs)
+
+    fun generateLicenseKey(duration: LicenseDuration): String {
+        val key = LicenseManager.generateKey(duration)
+        _generatedLicenseKey.value = key
+        _licenseNotice.value = "Generated ${duration.label} key: $key" to false
+        return key
+    }
+
+    fun activateLicenseKey(rawKey: String): Boolean {
+        val normalized = LicenseManager.normalizeKey(rawKey)
+        if (normalized.isBlank()) {
+            _licenseNotice.value = "Please enter a valid license key." to true
+            return false
+        }
+        val parsed = LicenseManager.parseDuration(normalized)
+        if (parsed == null) {
+            _licenseNotice.value = "Invalid or tampered license key." to true
+            return false
+        }
+        val nowMs = System.currentTimeMillis()
+        val prev = _activeLicenseRecord.value
+        val firstActivated = prev.history[normalized] ?: nowMs
+        val status = LicenseManager.validateKey(normalized, firstActivated, nowMs)
+        if (!status.isValid) {
+            _licenseNotice.value = (status.errorMessage ?: "License key has expired.") to true
+            return false
+        }
+        val updatedHistory = prev.history.toMutableMap().apply {
+            putIfAbsent(normalized, firstActivated)
+        }
+        hasLocalLicenseOverride = true
+        _activeLicenseRecord.value = StoredLicenseRecord(
+            key = normalized,
+            activatedAtMs = firstActivated,
+            history = updatedHistory
+        )
+        _licenseNotice.value = "Activated ${parsed.label} license (${status.formatRemaining(nowMs)})." to false
+        appendTabLog(_activeTabIndex.value, "License activated: ${parsed.label} (${status.formatRemaining(nowMs)}).", isError = false)
+        viewModelScope.launch {
+            localAccountStore.saveActivatedLicense(normalized, firstActivated)
+        }
+        return true
+    }
+
+    fun deactivateLicense() {
+        if (anyTabRunning.value) {
+            stopAllTabs()
+        }
+        hasLocalLicenseOverride = true
+        val prev = _activeLicenseRecord.value
+        _activeLicenseRecord.value = StoredLicenseRecord(history = prev.history)
+        _licenseNotice.value = "License deactivated on this device." to false
+        viewModelScope.launch {
+            localAccountStore.clearActivatedLicense()
+        }
+    }
+
+    fun clearLicenseNotice() {
+        _licenseNotice.value = null
     }
 
     fun importExtension(uri: Uri, displayName: String? = null) {
@@ -250,6 +386,14 @@ class MainViewModel(
         if (tabIndex !in engines.indices) return
         if (_tabStates.value[tabIndex].isRunning) return
 
+        val license = currentLicenseStatus()
+        if (!license.isValid) {
+            val errMsg = license.errorMessage ?: "Activate a valid license key before starting automation."
+            _licenseNotice.value = errMsg to true
+            appendTabLog(tabIndex, errMsg, isError = true)
+            return
+        }
+
         val cleanPwd = passwordInput.trim()
         if (cleanPwd.length < 6) {
             appendTabLog(tabIndex, "Password must be at least 6 characters before starting.", isError = true)
@@ -273,7 +417,7 @@ class MainViewModel(
 
         synchronized(tabJobs) {
             tabJobs[tabIndex]?.cancel()
-            val launchedJob = viewModelScope.launch(tabThreadPool.dispatcher) {
+            val launchedJob = viewModelScope.launch(tabThreadPool.dispatcherForTab(tabIndex)) {
                 val currentJob = coroutineContext[Job]
                 localAccountStore.savePassword(cleanPwd)
                 localAccountStore.saveCountry(country)
@@ -317,13 +461,20 @@ class MainViewModel(
     }
 
     fun startAllTabs(passwordInput: String, country: Country2Fa) {
+        val license = currentLicenseStatus()
+        if (!license.isValid) {
+            val errMsg = license.errorMessage ?: "Activate a valid license key before starting automation."
+            _licenseNotice.value = errMsg to true
+            appendTabLog(_activeTabIndex.value, errMsg, isError = true)
+            return
+        }
         val cleanPwd = passwordInput.trim()
         if (cleanPwd.length < 6) {
             appendTabLog(_activeTabIndex.value, "Password must be at least 6 characters before starting.", isError = true)
             return
         }
         batchStartJob?.cancel()
-        batchStartJob = viewModelScope.launch(tabThreadPool.dispatcher) {
+        batchStartJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
             for (idx in engines.indices) {
                 if (!_tabStates.value[idx].isRunning) {
                     TabThreadPool.runOnUiThread {

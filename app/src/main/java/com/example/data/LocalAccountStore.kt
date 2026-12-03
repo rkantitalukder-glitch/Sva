@@ -24,6 +24,9 @@ class LocalAccountStore(private val context: Context) {
         val SELECTED_COUNTRY = stringPreferencesKey("selected_country")
         val SAVED_ACCOUNTS_JSON = stringPreferencesKey("saved_accounts_json")
         val TELEGRAM_JOINED_URL = stringPreferencesKey("telegram_joined_url")
+        val ACTIVE_LICENSE_KEY = stringPreferencesKey("active_license_key")
+        val ACTIVE_LICENSE_AT = stringPreferencesKey("active_license_at")
+        val LICENSE_HISTORY_JSON = stringPreferencesKey("license_history_json")
     }
 
     val accountPassword: Flow<String> = context.autoTaskDataStore.data.map { prefs ->
@@ -42,6 +45,23 @@ class LocalAccountStore(private val context: Context) {
         parseAccountsJson(prefs[Keys.SAVED_ACCOUNTS_JSON] ?: "[]")
     }
 
+    val activeLicenseRecord: Flow<com.example.license.StoredLicenseRecord> =
+        context.autoTaskDataStore.data.map { prefs ->
+            val key = prefs[Keys.ACTIVE_LICENSE_KEY] ?: ""
+            val activatedAt = prefs[Keys.ACTIVE_LICENSE_AT]?.toLongOrNull() ?: 0L
+            val history = parseLicenseHistory(prefs[Keys.LICENSE_HISTORY_JSON] ?: "{}")
+            val resolvedAt = if (key.isNotBlank()) {
+                history[key] ?: activatedAt
+            } else {
+                0L
+            }
+            com.example.license.StoredLicenseRecord(
+                key = key,
+                activatedAtMs = resolvedAt,
+                history = history
+            )
+        }
+
     suspend fun savePassword(password: String) {
         context.autoTaskDataStore.edit { prefs ->
             prefs[Keys.ACCOUNT_PASSWORD] = password
@@ -57,6 +77,34 @@ class LocalAccountStore(private val context: Context) {
     suspend fun markTelegramJoined(normalizedUrl: String) {
         context.autoTaskDataStore.edit { prefs ->
             prefs[Keys.TELEGRAM_JOINED_URL] = normalizedUrl.trim()
+        }
+    }
+
+    suspend fun saveActivatedLicense(normalizedKey: String, nowMs: Long = System.currentTimeMillis()): Long {
+        var resolvedAt = nowMs
+        context.autoTaskDataStore.edit { prefs ->
+            val history = parseLicenseHistory(prefs[Keys.LICENSE_HISTORY_JSON] ?: "{}").toMutableMap()
+            val firstSeen = history[normalizedKey]
+            resolvedAt = firstSeen ?: nowMs
+            if (firstSeen == null) {
+                history[normalizedKey] = resolvedAt
+                // Bound stored history to latest 100 entries
+                if (history.size > 100) {
+                    val oldestKey = history.entries.minByOrNull { it.value }?.key
+                    if (oldestKey != null) history.remove(oldestKey)
+                }
+            }
+            prefs[Keys.ACTIVE_LICENSE_KEY] = normalizedKey
+            prefs[Keys.ACTIVE_LICENSE_AT] = resolvedAt.toString()
+            prefs[Keys.LICENSE_HISTORY_JSON] = encodeLicenseHistory(history)
+        }
+        return resolvedAt
+    }
+
+    suspend fun clearActivatedLicense() {
+        context.autoTaskDataStore.edit { prefs ->
+            prefs.remove(Keys.ACTIVE_LICENSE_KEY)
+            prefs.remove(Keys.ACTIVE_LICENSE_AT)
         }
     }
 
@@ -80,6 +128,30 @@ class LocalAccountStore(private val context: Context) {
         context.autoTaskDataStore.edit { prefs ->
             prefs[Keys.SAVED_ACCOUNTS_JSON] = "[]"
         }
+    }
+
+    private fun parseLicenseHistory(raw: String): Map<String, Long> {
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optLong(k, 0L)
+                    if (v > 0L) put(k, v)
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun encodeLicenseHistory(map: Map<String, Long>): String {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, v)
+        }
+        return obj.toString()
     }
 
     private fun parseAccountsJson(raw: String): List<SavedAccountRecord> {

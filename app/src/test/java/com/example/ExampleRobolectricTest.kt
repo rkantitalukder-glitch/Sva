@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.automation.RecoveryAction
 import com.example.automation.TabThreadPool
@@ -50,13 +51,13 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `launches directly into runner, extensions, and vault without license or admin tabs`() {
+    fun `launches into runner, extensions, vault, and license tabs smoothly`() {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("nav_tab_runner").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_tab_extensions").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_tab_vault").assertIsDisplayed()
-        assertEquals(0, composeRule.onAllNodesWithTag("nav_tab_license").fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("nav_tab_license").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithTag("nav_tab_admin").fetchSemanticsNodes().size)
 
         composeRule.onNodeWithTag("runner_tab_1").assertIsDisplayed()
@@ -65,8 +66,20 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("runner_tab_4").assertIsDisplayed()
         composeRule.onNodeWithTag("runner_start_all_button").assertIsDisplayed()
         composeRule.onNodeWithTag("runner_extensions_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("runner_license_pill").assertIsDisplayed()
 
-        // Switch to Extensions, Vault, and back to Runner smoothly
+        // Switch to License tab, generate a key, activate it cleanly, then verify other tabs
+        composeRule.onNodeWithTag("nav_tab_license").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("license_status_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("license_plan_10m").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("license_plan_lt").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("generate_license_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("quick_activate_generated_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("deactivate_license_button").performScrollTo().assertIsDisplayed()
+
         composeRule.onNodeWithTag("nav_tab_extensions").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("add_extension_zip_button").assertIsDisplayed()
@@ -79,7 +92,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `viewmodel starts and stops tabs without license gate`() {
+    fun `viewmodel enforces license gate before starting tabs and unlocks once activated`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val vm = MainViewModel(
             deviceId = "DEV-TEST-001",
@@ -90,6 +103,16 @@ class ExampleRobolectricTest {
 
         assertEquals(4, vm.tabStates.value.size)
         assertFalse(vm.tabStates.value[0].isRunning)
+
+        // Ensure clean locked state then confirm start is blocked without license
+        vm.deactivateLicense()
+        vm.startTab(0, "MetaPass123", Country2Fa.BD)
+        assertFalse(vm.tabStates.value[0].isRunning)
+
+        // Generate & activate valid 10 Mins license key, then start & stop cleanly
+        val key = vm.generateLicenseKey(com.example.license.LicenseDuration.TEN_MINUTES)
+        assertTrue(vm.activateLicenseKey(key))
+        assertTrue(vm.currentLicenseStatus().isValid)
 
         vm.startTab(0, "MetaPass123", Country2Fa.BD)
         assertTrue(vm.tabStates.value[0].isRunning)
@@ -242,14 +265,19 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `tab thread pool executes off main thread and lifecycle manager optimizes webview`() = runTest {
+    fun `tab thread pool assigns separate worker threads per tab and lifecycle manager optimizes webview`() = runTest {
         val pool = TabThreadPool(4)
         try {
-            val workerName = withContext(pool.dispatcher) {
-                Thread.currentThread().name
+            val workerNames = (0..3).map { tabIdx ->
+                withContext(pool.dispatcherForTab(tabIdx)) {
+                    Thread.currentThread().name
+                }
             }
-            assertTrue(workerName.startsWith("AutoTask-TabPool-"))
-            assertNotEquals("main", workerName)
+            assertEquals(4, workerNames.toSet().size)
+            workerNames.forEachIndexed { idx, workerName ->
+                assertTrue(workerName.startsWith("AutoTask-TabPool-${idx + 1}-"))
+                assertNotEquals("main", workerName)
+            }
         } finally {
             pool.shutdown()
         }

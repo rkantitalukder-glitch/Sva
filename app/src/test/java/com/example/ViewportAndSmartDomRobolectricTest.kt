@@ -252,6 +252,9 @@ class ViewportAndSmartDomRobolectricTest {
                 WebViewLifecycleManager.applyViewportReset(wv)
             }
 
+            val testKey = vm.generateLicenseKey(com.example.license.LicenseDuration.TEN_MINUTES)
+            assertTrue(vm.activateLicenseKey(testKey))
+
             // 1-Tab scenario: Focus mode on Tab 1
             vm.setGridCompactMode(false)
             vm.selectTab(0)

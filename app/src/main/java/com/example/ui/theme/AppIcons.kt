@@ -1044,4 +1044,30 @@ object AppIcons {
             }
         }
     }
+
+    val VpnKey: ImageVector by lazy {
+        materialIcon("VpnKey") {
+            fillPath {
+                moveTo(12.65f, 10f)
+                curveTo(11.83f, 7.67f, 9.61f, 6f, 7f, 6f)
+                curveToRelative(-3.31f, 0f, -6f, 2.69f, -6f, 6f)
+                reflectiveCurveToRelative(2.69f, 6f, 6f, 6f)
+                curveToRelative(2.61f, 0f, 4.83f, -1.67f, 5.65f, -4f)
+                horizontalLineTo(17f)
+                verticalLineToRelative(4f)
+                horizontalLineToRelative(4f)
+                verticalLineToRelative(-4f)
+                horizontalLineToRelative(2f)
+                verticalLineToRelative(-4f)
+                horizontalLineTo(12.65f)
+                close()
+                moveTo(7f, 14f)
+                curveToRelative(-1.1f, 0f, -2f, -0.9f, -2f, -2f)
+                reflectiveCurveToRelative(0.9f, -2f, 2f, -2f)
+                reflectiveCurveToRelative(2f, 0.9f, 2f, 2f)
+                reflectiveCurveToRelative(-0.9f, 2f, -2f, 2f)
+                close()
+            }
+        }
+    }
 }

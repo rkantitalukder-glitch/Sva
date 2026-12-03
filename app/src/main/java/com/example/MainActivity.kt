@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.automation.WebViewLifecycleManager
 import com.example.ui.screens.ExtensionsScreen
+import com.example.ui.screens.LicenseScreen
 import com.example.ui.screens.RunnerScreen
 import com.example.ui.screens.VaultScreen
 import com.example.ui.theme.AutoTaskTheme
@@ -60,7 +61,8 @@ private enum class AppTab(
 ) {
     RUNNER(R.string.tab_runner, AppIcons.PlayCircle, "nav_tab_runner"),
     EXTENSIONS(R.string.tab_extensions, AppIcons.Extension, "nav_tab_extensions"),
-    VAULT(R.string.tab_vault, AppIcons.Inventory2, "nav_tab_vault")
+    VAULT(R.string.tab_vault, AppIcons.Inventory2, "nav_tab_vault"),
+    LICENSE(R.string.tab_license, AppIcons.VpnKey, "nav_tab_license")
 }
 
 class MainActivity : ComponentActivity() {
@@ -99,14 +101,20 @@ private fun AutoTaskShell() {
     val extensions by viewModel.extensions.collectAsStateWithLifecycle()
     val extensionNotice by viewModel.extensionNotice.collectAsStateWithLifecycle()
     val isImportingExtension by viewModel.isImportingExtension.collectAsStateWithLifecycle()
+    val licenseStatus by viewModel.licenseStatus.collectAsStateWithLifecycle()
+    val generatedLicenseKey by viewModel.generatedLicenseKey.collectAsStateWithLifecycle()
+    val licenseNotice by viewModel.licenseNotice.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableStateOf(AppTab.RUNNER) }
     val runningTabCount = remember(tabStates) { tabStates.count { it.isRunning } }
     val activeExtensionCount = remember(extensions) { extensions.count { it.enabled } }
     val visibleTabs = AppTab.entries
 
-    BackHandler(enabled = selectedTab != AppTab.RUNNER) {
-        selectedTab = AppTab.RUNNER
+    // Never auto-exit app on Back press when automation, page loading, or Captcha solving is active
+    BackHandler(enabled = selectedTab != AppTab.RUNNER || runningTabCount > 0) {
+        if (selectedTab != AppTab.RUNNER) {
+            selectedTab = AppTab.RUNNER
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -173,6 +181,23 @@ private fun AutoTaskShell() {
                                                     ) {
                                                         Text("${savedAccounts.size}")
                                                     }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = tab.icon,
+                                                    contentDescription = stringResource(tab.labelRes)
+                                                )
+                                            }
+                                        } else if (tab == AppTab.LICENSE) {
+                                            BadgedBox(
+                                                badge = {
+                                                    Badge(
+                                                        containerColor = if (licenseStatus.isValid) {
+                                                            MaterialTheme.colorScheme.primary
+                                                        } else {
+                                                            MaterialTheme.colorScheme.error
+                                                        }
+                                                    )
                                                 }
                                             ) {
                                                 Icon(
@@ -266,7 +291,11 @@ private fun AutoTaskShell() {
                         onStartAll = viewModel::startAllTabs,
                         onStopAll = viewModel::stopAllTabs,
                         onWipeTab = viewModel::wipeTabSession,
-                        onClearTabLogs = viewModel::clearTabLogs
+                        onClearTabLogs = viewModel::clearTabLogs,
+                        licenseStatus = licenseStatus,
+                        licenseNotice = licenseNotice,
+                        onOpenLicense = { selectedTab = AppTab.LICENSE },
+                        onDismissLicenseNotice = viewModel::clearLicenseNotice
                     )
 
                     if (selectedTab == AppTab.EXTENSIONS) {
@@ -300,6 +329,25 @@ private fun AutoTaskShell() {
                             VaultScreen(
                                 accounts = savedAccounts,
                                 onClearAll = viewModel::clearSavedAccounts
+                            )
+                        }
+                    }
+
+                    if (selectedTab == AppTab.LICENSE) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.background,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1f)
+                        ) {
+                            LicenseScreen(
+                                licenseStatus = licenseStatus,
+                                generatedKey = generatedLicenseKey,
+                                notice = licenseNotice,
+                                onActivateKey = viewModel::activateLicenseKey,
+                                onGenerateKey = viewModel::generateLicenseKey,
+                                onDeactivate = viewModel::deactivateLicense,
+                                onDismissNotice = viewModel::clearLicenseNotice
                             )
                         }
                     }

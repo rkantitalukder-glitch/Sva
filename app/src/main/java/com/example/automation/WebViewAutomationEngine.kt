@@ -250,10 +250,17 @@ class WebViewAutomationEngine(
         return Base64.encodeToString(bytes, Base64.NO_WRAP).also { cachedSelfieBase64 = it }
     }
 
+    @Volatile
+    private var suppressAutoRecoveryForCheckpoint: Boolean = false
+
     private data class CycleContext(
         var email: String = "",
         var initialHotmail: String = "",
         var swappedToTempMail: Boolean = false,
+        var tempMailSwapEmail: String = "",
+        var useCanadaPhoneSignup: Boolean = false,
+        var signupCanadaPhone: String = "",
+        var triedInitialHotmailConfirm: Boolean = false,
         var token: String = "",
         var emailGeneratedInCycle: Boolean = false,
         var emailDeleted: Boolean = false,
@@ -3169,6 +3176,52 @@ class WebViewAutomationEngine(
                             waitTick(120L)
                         }
                     }
+
+                    // Explicitly wait for the opened dropdown popup/listbox to close completely before verifying & advancing
+                    val closeDeadline = System.currentTimeMillis() + 1_800L
+                    var sentDismissFallback = false
+                    while (System.currentTimeMillis() < closeDeadline) {
+                        checkNotStopped()
+                        val popupOpen = evalJsString(
+                            """
+                            (function() {
+                              var isVis = function(el) {
+                                if (!el || !el.isConnected) return false;
+                                var st = window.getComputedStyle(el);
+                                if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+                                var r = el.getBoundingClientRect();
+                                return r && r.width > 12 && r.height > 12;
+                              };
+                              var openMenus = Array.from(document.querySelectorAll('[role="listbox"], [role="menu"], [role="dialog"] [role="option"], [aria-expanded="true"][role="combobox"]'))
+                                .filter(function(el) {
+                                  if (!isVis(el)) return false;
+                                  if (el.getAttribute('aria-expanded') === 'true') return true;
+                                  return el.getAttribute('role') === 'listbox' || el.getAttribute('role') === 'menu' || el.getAttribute('role') === 'option';
+                                });
+                              return openMenus.length > 0 ? 'open' : 'closed';
+                            })();
+                            """.trimIndent()
+                        )
+                        if (popupOpen == "closed") break
+                        if (!sentDismissFallback && closeDeadline - System.currentTimeMillis() < 1_300L) {
+                            sentDismissFallback = true
+                            evalJs(
+                                """
+                                (function() {
+                                  try {
+                                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+                                    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+                                    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                                      document.activeElement.blur();
+                                    }
+                                  } catch(e) {}
+                                })();
+                                """.trimIndent()
+                            )
+                        }
+                        waitTick(80L)
+                    }
+                    waitTick(90L)
                 }
 
                 // Verify the target DOB slot actually holds the selected value in DOM before moving to next slot
@@ -4916,17 +4969,25 @@ class WebViewAutomationEngine(
             }
         }
 
-        // Stage 3: WebView / browser history back
+        // Stage 3: WebView / browser history back (never fire during active loading, Captcha, or Human Verification)
         var didWebBack = false
-        withContext(Dispatchers.Main) {
-            val wv = webView
-            if (wv != null && wv.canGoBack()) {
-                wv.goBack()
-                didWebBack = true
+        val blockAutoBack = isPageLoading ||
+            currentAutomationStep == AutomationStep.MANUAL_CAPTCHA ||
+            currentAutomationStep == AutomationStep.UPLOAD_SELFIE ||
+            isConfirmHumanScreen() ||
+            isCaptchaChallengeActive() ||
+            isVerificationSelfieScreen()
+        if (!blockAutoBack) {
+            withContext(Dispatchers.Main) {
+                val wv = webView
+                if (wv != null && wv.canGoBack()) {
+                    wv.goBack()
+                    didWebBack = true
+                }
             }
-        }
-        if (!didWebBack) {
-            evalJs("(function(){ try { window.history.back(); } catch(e) {} return true; })();")
+            if (!didWebBack) {
+                evalJs("(function(){ try { window.history.back(); } catch(e) {} return true; })();")
+            }
         }
         waitTick(750L)
         if (leftQrScreen()) return true
@@ -5645,12 +5706,17 @@ class WebViewAutomationEngine(
         )
 
         var consecutiveRateLimits = 0
+        var nextAttemptCanadaFallback = false
 
         try {
             while (!isStopped) {
                 ctx.email = ""
                 ctx.initialHotmail = ""
                 ctx.swappedToTempMail = false
+                ctx.tempMailSwapEmail = ""
+                ctx.useCanadaPhoneSignup = nextAttemptCanadaFallback
+                ctx.signupCanadaPhone = ""
+                ctx.triedInitialHotmailConfirm = false
                 ctx.token = ""
                 ctx.emailGeneratedInCycle = false
                 ctx.emailDeleted = false
@@ -5671,6 +5737,7 @@ class WebViewAutomationEngine(
                 ctx.twoFactorEnabled = false
                 ctx.twoFactorConfirmed = false
                 ctx.isStandaloneDobPage = false
+                suppressAutoRecoveryForCheckpoint = false
                 val (dobY, dobM, dobD) = generateRandomDob()
                 ctx.dobYear = dobY
                 ctx.dobMonth = dobM
@@ -5688,6 +5755,12 @@ class WebViewAutomationEngine(
                             probeState = { probeCurrentWebViewHealth() },
                             onRecoveryAction = { action ->
                                 handleMonitorRecoveryAction(action, onLog)
+                            },
+                            shouldSuppressRecovery = {
+                                isPageLoading ||
+                                    suppressAutoRecoveryForCheckpoint ||
+                                    currentAutomationStep == AutomationStep.MANUAL_CAPTCHA ||
+                                    currentAutomationStep == AutomationStep.UPLOAD_SELFIE
                             }
                         )
                         try {
@@ -5705,6 +5778,7 @@ class WebViewAutomationEngine(
                     }
                     consecutiveRateLimits = 0
                     consecutiveAccessDenied = 0
+                    nextAttemptCanadaFallback = false
                     emailDomainRotationStep = 0
                     useSoftwareLayerFallback = false
                     cycleAlreadyWiped = false
@@ -5732,6 +5806,12 @@ class WebViewAutomationEngine(
                     emailDomainRotationStep++
                     fingerprintConsumedInAttempt = true
                     lastGlobalAccessDeniedAtMs = System.currentTimeMillis()
+                    if (ctx.triedInitialHotmailConfirm && !ctx.useCanadaPhoneSignup) {
+                        nextAttemptCanadaFallback = true
+                        onLog("Hotmail confirmation triggered Access Denied — next retry will sign up with a random Canada (+1) mobile number.", true)
+                    } else {
+                        nextAttemptCanadaFallback = false
+                    }
                     runCatching { clickElement(listOf("OK", "Ok"), 220L) }
                     val cooldownMs = 3_200L + (consecutiveAccessDenied.coerceIn(1, 5) * 1_600L) + (tabNumber - 1) * 700L + Random.nextLong(350L, 950L)
                     onLog(
@@ -5765,6 +5845,7 @@ class WebViewAutomationEngine(
                 }
             }
         } finally {
+            suppressAutoRecoveryForCheckpoint = false
             currentAutomationStep = AutomationStep.IDLE
             webView?.takeIf { !WebViewLifecycleManager.isDestroyed(it) }?.let { wv ->
                 TabThreadPool.runOnUiThread {
@@ -5792,8 +5873,10 @@ class WebViewAutomationEngine(
         )
         val domCheckpointHint = rawProbe != null && (
             rawProbe.contains("\"hasCheckpointInteractive\":true") ||
-                rawProbe.contains("\"hasHumanCheck\":true")
+                rawProbe.contains("\"hasHumanCheck\":true") ||
+                rawProbe.contains("\"hasSelfiePrompt\":true")
             )
+        suppressAutoRecoveryForCheckpoint = checkpointStep || domCheckpointHint
         val state = WebViewStateDetector.interpretProbe(
             rawProbeJson = rawProbe,
             fallbackUrl = currentUrl,
@@ -6548,7 +6631,28 @@ class WebViewAutomationEngine(
                     return hasStrict || (onAuthDomain && !hasChooser && !hasSwitch)
                 }
 
-                if (isPageLoading) waitForLoadingToFinish(4_000L)
+                // Always wait until full page loading & spinners complete before clicking or typing into email input
+                waitForLoadingToFinish(6_500L)
+                val loadReadyDeadline = System.currentTimeMillis() + 3_500L
+                while (System.currentTimeMillis() < loadReadyDeadline) {
+                    checkNotStopped()
+                    val readyOk = evalJsString(
+                        """
+                        (function() {
+                          var rs = document.readyState || '';
+                          var spinners = Array.from(document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')).some(function(el) {
+                            var st = window.getComputedStyle(el);
+                            if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+                            var r = el.getBoundingClientRect();
+                            return r && r.width >= 6 && r.height >= 6;
+                          });
+                          return (!spinners && rs === 'complete') ? 'ready' : 'wait';
+                        })();
+                        """.trimIndent()
+                    )
+                    if (!isPageLoading && readyOk == "ready") break
+                    waitTick(90L)
+                }
                 waitForElement(strictAuthEmailInputs + authChooserSignals + switchToEmailTargets, 2_500L)
 
                 var curUrl = getWebViewUrl()
@@ -6564,6 +6668,7 @@ class WebViewAutomationEngine(
                     }
                     onLog("Selecting mobile number or email option...", false)
                     runMetaSignupStep(AutomationStep.CLICK_MOBILE_OPTION, ctx, onLog)
+                    waitForLoadingToFinish(5_000L)
 
                     curUrl = getWebViewUrl()
                     hasStrict = waitForElement(strictAuthEmailInputs, 3000L) != null
@@ -6574,19 +6679,44 @@ class WebViewAutomationEngine(
                     }
                 }
 
-                if (ctx.initialHotmail.isBlank()) {
-                    ctx.initialHotmail = generateRandomHotmail()
+                if (ctx.useCanadaPhoneSignup) {
+                    val pickerRes = ensureCountryCodeSelectedIfPresent(Country2Fa.CA)
+                    val caNational = ctx.signupCanadaPhone
+                        .removePrefix(Country2Fa.CA.dialCode)
+                        .ifBlank { Country2Fa.CA.generatePhone() }
+                    val caFull = "${Country2Fa.CA.dialCode}$caNational"
+                    val formattedCa = formatPhoneForEntry(
+                        country = Country2Fa.CA,
+                        national = caNational,
+                        hasCountryPicker = pickerRes.hasPicker,
+                        countryPickerMatched = pickerRes.matched
+                    )
+                    ctx.signupCanadaPhone = caFull
+                    ctx.initialHotmail = ""
+                    ctx.email = caFull
+                    ctx.token = ""
+                    ctx.emailGeneratedInCycle = false
+                    ctx.swappedToTempMail = false
+                    ctx.triedInitialHotmailConfirm = false
+                    fillInput(EMAIL_INPUT_SELECTORS, formattedCa, matchDigitsOnly = true)
+                    waitTick(120L)
+                    onLog("Canada fallback active — filled random CA number: $formattedCa", false)
+                } else {
+                    if (ctx.initialHotmail.isBlank()) {
+                        ctx.initialHotmail = generateRandomHotmail()
+                    }
+                    ctx.email = ctx.initialHotmail
+                    ctx.token = ""
+                    ctx.emailGeneratedInCycle = false
+                    ctx.swappedToTempMail = false
+                    fillInput(EMAIL_INPUT_SELECTORS, ctx.initialHotmail)
+                    waitTick(120L)
+                    onLog("Filled fresh Hotmail: ${ctx.initialHotmail}", false)
                 }
-                ctx.email = ctx.initialHotmail
-                ctx.token = ""
-                ctx.emailGeneratedInCycle = false
-                ctx.swappedToTempMail = false
-                fillInput(EMAIL_INPUT_SELECTORS, ctx.initialHotmail)
-                waitTick(120L)
-                onLog("Filled fresh Hotmail: ${ctx.initialHotmail}", false)
             }
 
             AutomationStep.CLICK_CONTINUE_META -> {
+                ctx.triedInitialHotmailConfirm = ctx.initialHotmail.isNotBlank() && !ctx.useCanadaPhoneSignup
                 val nextTargets = listOf(
                     "Get started on Meta AI",
                     "We'll create your Meta account",
@@ -8401,9 +8531,51 @@ class WebViewAutomationEngine(
                 onLog("Meta AI logged in directly without OTP — checking Join Waitlist...", false)
                 return
             }
-            if (isMetaOtpInputPresent() || isEditEmailInputVisible()) {
+            if (isEditEmailInputVisible() ||
+                waitForElement(listOf("Edit mobile number or email", "Edit email", "Change email", "Use a different email"), 65L) != null
+            ) {
+                if (!isEditEmailInputVisible()) {
+                    runCatching {
+                        clickElement(
+                            listOf("Edit mobile number or email", "Edit email", "Change email", "Use a different email"),
+                            1_200L
+                        )
+                    }
+                    waitTick(250L)
+                }
+                if (isEditEmailInputVisible() && !ctx.swappedToTempMail) {
+                    onLog("Edit mobile number or email detected — generating @${TempMailClient.LLSZ_DOMAIN} Temp Mail...", false)
+                    val llszSession = tempMailClient.generateLlszPreferredEmail { isStopped }
+                    ctx.tempMailSwapEmail = llszSession.email
+                    ctx.email = llszSession.email
+                    ctx.token = llszSession.token
+                    ctx.museEmail = llszSession.email
+                    ctx.museToken = llszSession.token
+                    ctx.swappedToTempMail = true
+                    ctx.emailGeneratedInCycle = true
+                    ctx.preOtpMailIds = runCatching {
+                        tempMailClient.getInboxMailIds(llszSession.email, llszSession.token) { isStopped }.toSet()
+                    }.getOrDefault(emptySet())
+                    ctx.preOtpSnapshotTaken = true
+                    fillInput(EMAIL_INPUT_SELECTORS, llszSession.email)
+                    waitTick(140L)
+                    val submitEditTargets = listOf("Continue", "Save", "Update", "Send code", "Next", "button[type=\"submit\"]")
+                    val editRes = runCatching { clickElement(submitEditTargets, 1_100L) }.getOrNull()
+                    waitTick(260L)
+                    if (editRes != null && isEditEmailInputVisible()) {
+                        val fresh = measureElementCenter(submitEditTargets)?.takeIf { it.optBoolean("ok") } ?: editRes
+                        tapWebViewVerifiedTarget(fresh)
+                        waitTick(240L)
+                    }
+                    handleHumanVerificationAndCaptcha(AutomationStep.VERIFY_META_OTP, onStepChanged, onLog)
+                    onLog("Updated contact to ${llszSession.email} — redirecting to Muse AI...", false)
+                }
                 ctx.metaOtpRequested = true
-                onLog("Meta OTP prompt detected — redirecting directly to Muse AI (https://muse.ai/)...", false)
+                return
+            }
+            if (isMetaOtpInputPresent()) {
+                ctx.metaOtpRequested = true
+                onLog("Meta OTP prompt detected — redirecting to Muse AI (https://muse.ai/)...", false)
                 return
             }
 
@@ -8650,13 +8822,17 @@ class WebViewAutomationEngine(
                 continue
             }
 
-            // Step B: Enter fresh Temp Mail into Muse AI email input and submit
+            // Step B: Enter @llsz.xyz Temp Mail into Muse AI email input and submit
             if (hasEmailInput && (!emailSubmitted || !hasOtpInput)) {
                 if (ctx.museEmail.isBlank() || ctx.museToken.isBlank()) {
-                    onLog("Generating fresh TempMail Plus inbox for Muse AI...", false)
-                    val session = tempMailClient.generateRandomEmail { isStopped }
+                    onLog("Generating @${TempMailClient.LLSZ_DOMAIN} Temp Mail inbox for Muse AI...", false)
+                    val session = tempMailClient.generateLlszPreferredEmail { isStopped }
                     ctx.museEmail = session.email
                     ctx.museToken = session.token
+                    if (ctx.email.isBlank() || !ctx.email.contains("@")) {
+                        ctx.email = session.email
+                        ctx.token = session.token
+                    }
                     musePreIds = runCatching {
                         tempMailClient.getInboxMailIds(ctx.museEmail, ctx.museToken) { isStopped }.toSet()
                     }.getOrDefault(emptySet())
@@ -8703,7 +8879,7 @@ class WebViewAutomationEngine(
             // Step D: Fetch Muse OTP from TempMail, enter code, confirm, and handle any Human Verification/Captcha
             if (hasOtpInput || hasOtpPhrase) {
                 if (ctx.museEmail.isBlank() || ctx.museToken.isBlank()) {
-                    val session = tempMailClient.generateRandomEmail { isStopped }
+                    val session = tempMailClient.generateLlszPreferredEmail { isStopped }
                     ctx.museEmail = session.email
                     ctx.museToken = session.token
                 }
@@ -10096,8 +10272,16 @@ class WebViewAutomationEngine(
                                 clickElement(listOf("[aria-label*=\"Back\" i]", "button[aria-label*=\"Back\" i]", "Back"), 750L)
                             }.isSuccess
                             if (!backed) {
-                                withContext(Dispatchers.Main) {
-                                    if (isUsableWebView(webView) && webView?.canGoBack() == true) webView?.goBack()
+                                val allowWebBack = !isPageLoading &&
+                                    currentAutomationStep != AutomationStep.MANUAL_CAPTCHA &&
+                                    currentAutomationStep != AutomationStep.UPLOAD_SELFIE &&
+                                    !isConfirmHumanScreen() &&
+                                    !isCaptchaChallengeActive() &&
+                                    !isVerificationSelfieScreen()
+                                if (allowWebBack) {
+                                    withContext(Dispatchers.Main) {
+                                        if (isUsableWebView(webView) && webView?.canGoBack() == true) webView?.goBack()
+                                    }
                                 }
                             }
                             waitTick(650L)
