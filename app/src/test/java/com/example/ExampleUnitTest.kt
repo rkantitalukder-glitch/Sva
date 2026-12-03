@@ -534,4 +534,16 @@ class ExampleUnitTest {
             assertEquals("+1", Country2Fa.CA.dialCode)
         }
     }
+
+    @Test
+    fun `admin access policy strictly allows verified authorized admin emails and rejects users or unverified accounts`() {
+        assertTrue(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin("rkantitalukder@gmail.com", emailVerified = true))
+        assertTrue(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin(" RkantiTalukder@gmail.com ", emailVerified = true))
+        assertTrue(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin("sarkershraboni28@gmail.com", emailVerified = true))
+        assertFalse(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin("rkantitalukder@gmail.com", emailVerified = false))
+        assertFalse(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin("sarkershraboni28@gmail.com", emailVerified = false))
+        assertFalse(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin("normaluser@gmail.com", emailVerified = true))
+        assertFalse(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin("", emailVerified = true))
+        assertFalse(com.example.auth.AdminAccessPolicy.isAuthorizedAdmin(null, emailVerified = true))
+    }
 }

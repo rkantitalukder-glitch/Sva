@@ -11,7 +11,7 @@
         },
         "plan": {
           "type": "string",
-          "enum": ["7D", "30D", "90D", "LIFETIME"],
+          "enum": ["10M", "20M", "7D", "15D", "30D", "90D", "LT", "LIFETIME"],
           "description": "Subscription tier for the license key."
         },
         "durationDays": {

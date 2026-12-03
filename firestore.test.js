@@ -10,6 +10,8 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ADMIN_UID = "admin_001";
 const ADMIN_EMAIL = "rkantitalukder@gmail.com";
+const SECOND_ADMIN_UID = "admin_002";
+const SECOND_ADMIN_EMAIL = "sarkershraboni28@gmail.com";
 const ALICE_UID = "alice_123";
 const ALICE_EMAIL = "alice@example.com";
 const BOB_UID = "bob_456";
@@ -17,9 +19,9 @@ const BOB_UID = "bob_456";
 const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
 
-function adminContext(emailVerified = true) {
-  return testEnv.authenticatedContext(ADMIN_UID, {
-    email: ADMIN_EMAIL,
+function adminContext(emailVerified = true, email = ADMIN_EMAIL, uid = ADMIN_UID) {
+  return testEnv.authenticatedContext(uid, {
+    email,
     email_verified: emailVerified,
   });
 }
@@ -80,26 +82,41 @@ test("Unauthenticated user: denied all reads and writes", async () => {
   );
 });
 
-test("Email spoofing test: unverified admin email is rejected", async () => {
-  const spoofDb = adminContext(false).firestore();
+test("Email spoofing test: unverified admin emails are rejected", async () => {
+  const spoofDb1 = adminContext(false, ADMIN_EMAIL, ADMIN_UID).firestore();
+  const spoofDb2 = adminContext(false, SECOND_ADMIN_EMAIL, SECOND_ADMIN_UID).firestore();
   await assertFails(
-    spoofDb
+    spoofDb1
       .collection("licenses")
       .doc("AUTO-SPOOF-9999")
       .set(makeUnusedLicensePayload("AUTO-SPOOF-9999"))
   );
-  await assertFails(spoofDb.collection("licenses").get());
+  await assertFails(spoofDb1.collection("licenses").get());
+  await assertFails(
+    spoofDb2
+      .collection("licenses")
+      .doc("AUTO-SPOOF-8888")
+      .set(makeUnusedLicensePayload("AUTO-SPOOF-8888", { createdByUid: SECOND_ADMIN_UID }))
+  );
+  await assertFails(spoofDb2.collection("licenses").get());
 });
 
-test("Verified admin: can create, list, update, and delete license keys", async () => {
-  const admDb = adminContext(true).firestore();
+test("Verified admins: both authorized emails can create all 6 plans, list, update, and delete license keys", async () => {
+  const admDb = adminContext(true, ADMIN_EMAIL, ADMIN_UID).firestore();
+  const secondAdmDb = adminContext(true, SECOND_ADMIN_EMAIL, SECOND_ADMIN_UID).firestore();
   const key = "AUTO-ADMN-1234";
 
   await assertSucceeds(
-    admDb.collection("licenses").doc(key).set(makeUnusedLicensePayload(key))
+    admDb.collection("licenses").doc(key).set(makeUnusedLicensePayload(key, { plan: "10M", durationDays: 0 }))
+  );
+  await assertSucceeds(
+    secondAdmDb.collection("licenses").doc("AUTO-ADMN-5678").set(
+      makeUnusedLicensePayload("AUTO-ADMN-5678", { plan: "LT", durationDays: 0, createdByUid: SECOND_ADMIN_UID })
+    )
   );
 
   await assertSucceeds(admDb.collection("licenses").get());
+  await assertSucceeds(secondAdmDb.collection("licenses").get());
 
   await assertSucceeds(
     admDb.collection("licenses").doc(key).update({

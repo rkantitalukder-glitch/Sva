@@ -7,6 +7,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
-import com.example.ui.theme.AppIcons
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
@@ -33,9 +33,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -44,15 +47,30 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.auth.AuthenticatedUser
+import com.example.auth.GoogleAuthManager
+import com.example.auth.authStateFlow
+import com.example.auth.toAuthenticatedUser
 import com.example.automation.WebViewLifecycleManager
+import com.example.ui.screens.AdminScreen
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ExtensionsScreen
 import com.example.ui.screens.LicenseScreen
 import com.example.ui.screens.RunnerScreen
 import com.example.ui.screens.VaultScreen
+import com.example.ui.theme.AppIcons
 import com.example.ui.theme.AutoTaskTheme
 import com.example.viewmodel.MainViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+
+@VisibleForTesting
+internal val testAuthUserOverride = MutableStateFlow<AuthenticatedUser?>(null)
 
 private enum class AppTab(
     val labelRes: Int,
@@ -62,7 +80,8 @@ private enum class AppTab(
     RUNNER(R.string.tab_runner, AppIcons.PlayCircle, "nav_tab_runner"),
     EXTENSIONS(R.string.tab_extensions, AppIcons.Extension, "nav_tab_extensions"),
     VAULT(R.string.tab_vault, AppIcons.Inventory2, "nav_tab_vault"),
-    LICENSE(R.string.tab_license, AppIcons.VpnKey, "nav_tab_license")
+    LICENSE(R.string.tab_license, AppIcons.VpnKey, "nav_tab_license"),
+    ADMIN(R.string.tab_admin, AppIcons.Shield, "nav_tab_admin")
 }
 
 class MainActivity : ComponentActivity() {
@@ -75,21 +94,64 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             AutoTaskTheme(darkTheme = true) {
-                AutoTaskShell()
+                AutoTaskAppNavigation()
             }
         }
     }
 }
 
 @Composable
-private fun AutoTaskShell() {
+private fun AutoTaskAppNavigation() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    val authInstance = remember { runCatching { Firebase.auth }.getOrNull() }
+    val firebaseUser by remember(authInstance) {
+        authInstance?.authStateFlow() ?: flowOf(null)
+    }.collectAsStateWithLifecycle(
+        initialValue = authInstance?.currentUser?.toAuthenticatedUser()
+    )
+    val testUser by testAuthUserOverride.collectAsStateWithLifecycle()
+    val activeUser = testUser ?: firebaseUser
+
+    if (activeUser == null || !activeUser.isSignedIn) {
+        AuthScreen(
+            onAuthSuccess = { /* AuthStateListener emits updated user automatically */ }
+        )
+    } else {
+        key(activeUser.uid) {
+            AutoTaskShell(
+                currentUser = activeUser,
+                onSignOut = {
+                    if (testAuthUserOverride.value != null) {
+                        testAuthUserOverride.value = null
+                    } else {
+                        GoogleAuthManager.signOut(
+                            credentialManager = credentialManager,
+                            scope = scope
+                        )
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoTaskShell(
+    currentUser: AuthenticatedUser,
+    onSignOut: () -> Unit
+) {
     val context = LocalContext.current
     val viewModel: MainViewModel = viewModel(
-        factory = remember {
-            MainViewModel.provideFactory(context)
+        key = currentUser.uid,
+        factory = remember(currentUser.uid, currentUser.email, currentUser.emailVerified) {
+            MainViewModel.provideFactory(context, currentUser)
         }
     )
 
+    val isAdmin by viewModel.isAdmin.collectAsStateWithLifecycle()
     val telegramConfig by viewModel.telegramConfig.collectAsStateWithLifecycle()
     val hasJoinedTelegram by viewModel.hasJoinedTelegramChannel.collectAsStateWithLifecycle()
     val activeTabIndex by viewModel.activeTabIndex.collectAsStateWithLifecycle()
@@ -104,11 +166,20 @@ private fun AutoTaskShell() {
     val licenseStatus by viewModel.licenseStatus.collectAsStateWithLifecycle()
     val generatedLicenseKey by viewModel.generatedLicenseKey.collectAsStateWithLifecycle()
     val licenseNotice by viewModel.licenseNotice.collectAsStateWithLifecycle()
+    val issuedLicensesState by viewModel.issuedLicensesState.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableStateOf(AppTab.RUNNER) }
     val runningTabCount = remember(tabStates) { tabStates.count { it.isRunning } }
     val activeExtensionCount = remember(extensions) { extensions.count { it.enabled } }
-    val visibleTabs = AppTab.entries
+    val visibleTabs = remember(isAdmin) {
+        if (isAdmin) AppTab.entries else AppTab.entries.filter { it != AppTab.ADMIN }
+    }
+
+    LaunchedEffect(isAdmin) {
+        if (!isAdmin && selectedTab == AppTab.ADMIN) {
+            selectedTab = AppTab.RUNNER
+        }
+    }
 
     // Never auto-exit app on Back press when automation, page loading, or Captcha solving is active
     BackHandler(enabled = selectedTab != AppTab.RUNNER || runningTabCount > 0) {
@@ -341,13 +412,49 @@ private fun AutoTaskShell() {
                                 .zIndex(1f)
                         ) {
                             LicenseScreen(
+                                currentUser = currentUser,
+                                isAdmin = isAdmin,
                                 licenseStatus = licenseStatus,
-                                generatedKey = generatedLicenseKey,
                                 notice = licenseNotice,
                                 onActivateKey = viewModel::activateLicenseKey,
-                                onGenerateKey = viewModel::generateLicenseKey,
                                 onDeactivate = viewModel::deactivateLicense,
-                                onDismissNotice = viewModel::clearLicenseNotice
+                                onDismissNotice = viewModel::clearLicenseNotice,
+                                onSignOut = {
+                                    viewModel.stopAllTabs()
+                                    onSignOut()
+                                },
+                                onOpenAdminPanel = {
+                                    if (isAdmin) {
+                                        selectedTab = AppTab.ADMIN
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (isAdmin && selectedTab == AppTab.ADMIN) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.background,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1f)
+                        ) {
+                            AdminScreen(
+                                currentUser = currentUser,
+                                generatedKey = generatedLicenseKey,
+                                notice = licenseNotice,
+                                issuedLicensesState = issuedLicensesState,
+                                telegramConfig = telegramConfig,
+                                onGenerateKey = viewModel::generateLicenseKey,
+                                onActivateKey = viewModel::activateLicenseKey,
+                                onRevokeLicense = viewModel::revokeCloudLicense,
+                                onDeleteLicense = viewModel::deleteCloudLicense,
+                                onSaveTelegramConfig = viewModel::saveTelegramConfig,
+                                onDismissNotice = viewModel::clearLicenseNotice,
+                                onSignOut = {
+                                    viewModel.stopAllTabs()
+                                    onSignOut()
+                                }
                             )
                         }
                     }

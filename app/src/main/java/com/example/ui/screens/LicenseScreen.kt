@@ -2,13 +2,9 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,8 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,11 +29,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,14 +42,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.license.LicenseDuration
+import com.example.auth.AuthenticatedUser
 import com.example.license.LicenseStatus
 import com.example.ui.theme.AmberBright
 import com.example.ui.theme.AmberContainer
@@ -66,7 +57,6 @@ import com.example.ui.theme.AppIcons
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.CyanBright
-import com.example.ui.theme.CyanTertiary
 import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldPrimary
@@ -79,21 +69,21 @@ import com.example.ui.theme.VioletBright
 import com.example.ui.theme.VioletContainer
 import com.example.ui.theme.VioletPrimary
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LicenseScreen(
+    currentUser: AuthenticatedUser,
+    isAdmin: Boolean,
     licenseStatus: LicenseStatus,
-    generatedKey: String?,
     notice: Pair<String, Boolean>?,
     onActivateKey: (String) -> Boolean,
-    onGenerateKey: (LicenseDuration) -> String,
     onDeactivate: () -> Unit,
     onDismissNotice: () -> Unit,
+    onSignOut: () -> Unit,
+    onOpenAdminPanel: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
     var keyInput by rememberSaveable { mutableStateOf("") }
-    var selectedPlan by remember { mutableStateOf(LicenseDuration.DAYS_7) }
 
     Box(
         modifier = modifier
@@ -109,6 +99,112 @@ fun LicenseScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Signed-In Google Account Strip (shows verified email + Sign Out; Admin Panel link ONLY for Admin)
+            Surface(
+                color = MidnightSurface,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        width = 1.dp,
+                        color = if (isAdmin) VioletPrimary.copy(alpha = 0.5f) else MidnightOutline.copy(alpha = 0.75f),
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    .testTag("signed_in_account_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(if (isAdmin) VioletContainer else EmeraldContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Shield,
+                                contentDescription = "Google account",
+                                tint = if (isAdmin) VioletBright else EmeraldBright,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = currentUser.displayName.ifBlank { "Google Account" },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Surface(
+                                    color = if (isAdmin) VioletContainer else MidnightDeep,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (isAdmin) "ADMIN" else "USER",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isAdmin) VioletBright else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = currentUser.email.ifBlank { "Not signed in" },
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("signed_in_email_text")
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 42.dp)
+                                .testTag("sign_out_button")
+                        ) {
+                            Text(stringResource(R.string.sign_out), fontSize = 12.sp)
+                        }
+                    }
+
+                    if (isAdmin) {
+                        Button(
+                            onClick = onOpenAdminPanel,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VioletPrimary,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .testTag("open_admin_panel_button")
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.AutoFixHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Open Admin Key Panel", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
             // Header Card: Current License Status & Live Remaining Time
             val statusColor = when {
                 licenseStatus.isValid -> EmeraldPrimary
@@ -293,7 +389,7 @@ fun LicenseScreen(
                 }
             }
 
-            // Key Activation Card
+            // Key Activation Card (User & Admin can enter a key here; Key Generator is strictly NOT shown here)
             Surface(
                 color = MidnightSurface,
                 shape = RoundedCornerShape(18.dp),
@@ -394,176 +490,13 @@ fun LicenseScreen(
                             Text("Paste")
                         }
                     }
-                }
-            }
 
-            // Key Generator Card (All 6 Exact Plans)
-            Surface(
-                color = MidnightSurface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, VioletPrimary.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.AutoFixHigh,
-                            contentDescription = null,
-                            tint = VioletBright,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column {
-                            Text(
-                                text = "License Key Generator",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Select a duration to generate an offline-verified key",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        LicenseDuration.entries.forEach { plan ->
-                            val isSelected = selectedPlan == plan
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = { selectedPlan = plan },
-                                label = {
-                                    Text(
-                                        text = plan.label,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 12.sp
-                                    )
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = VioletContainer,
-                                    selectedLabelColor = VioletBright,
-                                    containerColor = MidnightDeep.copy(alpha = 0.6f),
-                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = isSelected,
-                                    borderColor = MidnightOutline,
-                                    selectedBorderColor = VioletPrimary
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("license_plan_${plan.code.lowercase()}")
-                            )
-                        }
-                    }
-
-                    Button(
-                        onClick = { onGenerateKey(selectedPlan) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = VioletPrimary,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("generate_license_button")
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Bolt,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                    if (!isAdmin) {
                         Text(
-                            text = "Generate ${selectedPlan.label} Key",
-                            fontWeight = FontWeight.Bold
+                            text = stringResource(R.string.user_license_only_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    }
-
-                    if (!generatedKey.isNullOrBlank()) {
-                        Surface(
-                            color = MidnightDeep,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, CyanTertiary.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = "Generated Key:",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = generatedKey,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = CyanBright,
-                                    modifier = Modifier.testTag("generated_license_key_text")
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(generatedKey))
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag("copy_generated_license_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = AppIcons.ContentCopy,
-                                            contentDescription = "Copy generated key",
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Copy")
-                                    }
-                                    Button(
-                                        onClick = {
-                                            keyInput = generatedKey
-                                            onActivateKey(generatedKey)
-                                        },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = EmeraldPrimary,
-                                            contentColor = MidnightDeep
-                                        ),
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .testTag("quick_activate_generated_button")
-                                    ) {
-                                        Text("Activate Now", fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }

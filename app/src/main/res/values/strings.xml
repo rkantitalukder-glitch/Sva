@@ -17,4 +17,7 @@
     <string name="export_xlsx">Export XLSX</string>
     <string name="clear_saved">Clear All</string>
     <string name="sign_out">Sign Out</string>
+    <string name="admin_panel_title">Admin Key Panel</string>
+    <string name="admin_panel_subtitle">Email-locked license issuer &amp; remote Telegram channel control.</string>
+    <string name="user_license_only_hint">Contact Admin to receive your activation license key.</string>
 </resources>

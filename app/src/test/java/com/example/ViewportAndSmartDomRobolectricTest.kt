@@ -230,14 +230,27 @@ class ViewportAndSmartDomRobolectricTest {
         assertTrue(verifyJs.contains("Enter code"))
     }
 
+    @org.junit.After
+    fun tearDownAuthOverride() {
+        testAuthUserOverride.value = null
+    }
+
     @Test
     fun `1-tab focus and 4-tab simultaneous lifecycle manage webviews and grid toggles cleanly`() = runBlocking {
+        val adminUser = com.example.auth.AuthenticatedUser(
+            uid = "admin-vp-001",
+            email = "rkantitalukder@gmail.com",
+            emailVerified = true,
+            displayName = "Admin VP"
+        )
+        testAuthUserOverride.value = adminUser
         val context = ApplicationProvider.getApplicationContext<Context>()
         val vm = MainViewModel(
             deviceId = "DEV-VP-TEST",
             telegramConfigRepository = TelegramConfigRepository(context),
             localAccountStore = LocalAccountStore(context),
-            extensionManager = ExtensionManager.getInstance(context)
+            extensionManager = ExtensionManager.getInstance(context),
+            currentUser = adminUser
         )
 
         val webViews = List(4) { WebView(context) }

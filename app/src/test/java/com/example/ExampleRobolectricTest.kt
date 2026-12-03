@@ -10,7 +10,10 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
+import com.example.auth.AdminAccessPolicy
+import com.example.auth.AuthenticatedUser
 import com.example.automation.RecoveryAction
 import com.example.automation.TabThreadPool
 import com.example.automation.TempMailClient
@@ -21,11 +24,14 @@ import com.example.automation.WebViewStateDetector
 import com.example.data.LocalAccountStore
 import com.example.data.TelegramConfigRepository
 import com.example.extensions.ExtensionManager
+import com.example.license.LicenseDuration
+import com.example.license.LicenseManager
 import com.example.model.AutomationStep
 import com.example.model.Country2Fa
 import com.example.viewmodel.MainViewModel
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -43,6 +49,11 @@ class ExampleRobolectricTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
 
+    @After
+    fun tearDownAuthOverride() {
+        testAuthUserOverride.value = null
+    }
+
     @Test
     fun `read app name from context`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -51,7 +62,26 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `launches into runner, extensions, vault, and license tabs smoothly`() {
+    fun `unauthenticated user sees google sign-in gate and zero admin or runner controls`() {
+        testAuthUserOverride.value = null
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("auth_gate_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("sign_in_with_google_button").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("nav_tab_admin").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("nav_tab_runner").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("generate_license_button").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun `regular user sees 4 tabs with admin panel completely hidden while verified admin unlocks key generator`() {
+        // 1. Regular user signed in -> NO Admin tab, NO key generator on License tab
+        testAuthUserOverride.value = AuthenticatedUser(
+            uid = "user-001",
+            email = "buyer@example.com",
+            emailVerified = true,
+            displayName = "Regular User"
+        )
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("nav_tab_runner").assertIsDisplayed()
@@ -60,25 +90,48 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("nav_tab_license").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithTag("nav_tab_admin").fetchSemanticsNodes().size)
 
-        composeRule.onNodeWithTag("runner_tab_1").assertIsDisplayed()
-        composeRule.onNodeWithTag("runner_tab_2").assertIsDisplayed()
-        composeRule.onNodeWithTag("runner_tab_3").assertIsDisplayed()
-        composeRule.onNodeWithTag("runner_tab_4").assertIsDisplayed()
-        composeRule.onNodeWithTag("runner_start_all_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("runner_extensions_pill").assertIsDisplayed()
-        composeRule.onNodeWithTag("runner_license_pill").assertIsDisplayed()
-
-        // Switch to License tab, generate a key, activate it cleanly, then verify other tabs
         composeRule.onNodeWithTag("nav_tab_license").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("license_status_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("signed_in_email_text").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("generate_license_button").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("open_admin_panel_button").fetchSemanticsNodes().size)
+
+        // Regular user can activate an Admin-issued key cleanly
+        val issuedKey = LicenseManager.generateKey(LicenseDuration.TEN_MINUTES)
+        composeRule.onNodeWithTag("license_key_input").performScrollTo().performTextInput(issuedKey)
+        composeRule.onNodeWithTag("activate_license_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("deactivate_license_button").performScrollTo().assertIsDisplayed()
+
+        // 2. Spoofed / unverified admin email -> MUST STILL hide Admin panel
+        testAuthUserOverride.value = AuthenticatedUser(
+            uid = "spoof-001",
+            email = "rkantitalukder@gmail.com",
+            emailVerified = false,
+            displayName = "Unverified"
+        )
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithTag("nav_tab_admin").fetchSemanticsNodes().size)
+
+        // 3. Verified Admin email -> Admin Panel tab and 6-tier Key Generator unlock cleanly
+        testAuthUserOverride.value = AuthenticatedUser(
+            uid = "admin-001",
+            email = "sarkershraboni28@gmail.com",
+            emailVerified = true,
+            displayName = "Admin User"
+        )
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("nav_tab_admin").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("admin_panel_screen").assertIsDisplayed()
         composeRule.onNodeWithTag("license_plan_10m").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("license_plan_lt").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("generate_license_button").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("quick_activate_generated_button").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("deactivate_license_button").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_tab_extensions").performClick()
         composeRule.waitForIdle()
@@ -92,15 +145,38 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `viewmodel enforces license gate before starting tabs and unlocks once activated`() {
+    fun `viewmodel locks key generation to verified admin emails and enforces license gate`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val regularVm = MainViewModel(
+            deviceId = "DEV-USER-001",
+            telegramConfigRepository = TelegramConfigRepository(context),
+            localAccountStore = LocalAccountStore(context),
+            extensionManager = ExtensionManager.getInstance(context),
+            currentUser = AuthenticatedUser(
+                uid = "user-001",
+                email = "regular@gmail.com",
+                emailVerified = true,
+                displayName = "Regular"
+            )
+        )
+        assertFalse(regularVm.isAdmin.value)
+        assertEquals("", regularVm.generateLicenseKey(LicenseDuration.DAYS_7))
+
+        val adminUser = AuthenticatedUser(
+            uid = "admin-001",
+            email = "rkantitalukder@gmail.com",
+            emailVerified = true,
+            displayName = "Admin"
+        )
+        assertTrue(AdminAccessPolicy.isAuthorizedAdmin(adminUser))
         val vm = MainViewModel(
             deviceId = "DEV-TEST-001",
             telegramConfigRepository = TelegramConfigRepository(context),
             localAccountStore = LocalAccountStore(context),
-            extensionManager = ExtensionManager.getInstance(context)
+            extensionManager = ExtensionManager.getInstance(context),
+            currentUser = adminUser
         )
-
+        assertTrue(vm.isAdmin.value)
         assertEquals(4, vm.tabStates.value.size)
         assertFalse(vm.tabStates.value[0].isRunning)
 
@@ -109,8 +185,9 @@ class ExampleRobolectricTest {
         vm.startTab(0, "MetaPass123", Country2Fa.BD)
         assertFalse(vm.tabStates.value[0].isRunning)
 
-        // Generate & activate valid 10 Mins license key, then start & stop cleanly
-        val key = vm.generateLicenseKey(com.example.license.LicenseDuration.TEN_MINUTES)
+        // Generate & activate valid 10 Mins license key as Admin, then start & stop cleanly
+        val key = vm.generateLicenseKey(LicenseDuration.TEN_MINUTES)
+        assertTrue(key.isNotBlank())
         assertTrue(vm.activateLicenseKey(key))
         assertTrue(vm.currentLicenseStatus().isValid)
 
@@ -496,6 +573,12 @@ class ExampleRobolectricTest {
 
     @Test
     fun `compact four-tab dock switches tabs and toggles split view without hiding webview controls`() {
+        testAuthUserOverride.value = AuthenticatedUser(
+            uid = "user-dock",
+            email = "dock@example.com",
+            emailVerified = true,
+            displayName = "Dock Tester"
+        )
         composeRule.waitForIdle()
 
         listOf("runner_tab_1", "runner_tab_2", "runner_tab_3", "runner_tab_4").forEach { tag ->

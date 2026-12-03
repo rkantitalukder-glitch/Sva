@@ -23,8 +23,8 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        (request.auth.token.email == 'rkantitalukder@gmail.com' &&
-         request.auth.token.email_verified == true) ||
+        (request.auth.token.email_verified == true &&
+         request.auth.token.email in ['rkantitalukder@gmail.com', 'sarkershraboni28@gmail.com']) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -33,7 +33,7 @@ service cloud.firestore {
       return data.keyCode is string &&
              data.keyCode.size() >= 8 &&
              data.keyCode.size() <= 64 &&
-             data.plan in ['7D', '30D', '90D', 'LIFETIME'] &&
+             data.plan in ['10M', '20M', '7D', '15D', '30D', '90D', 'LT', 'LIFETIME'] &&
              data.durationDays is int &&
              data.durationDays >= 0 &&
              data.durationDays <= 3650 &&

@@ -10,9 +10,14 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.auth.AdminAccessPolicy
+import com.example.auth.AuthenticatedUser
 import com.example.automation.TabThreadPool
 import com.example.automation.TempMailClient
 import com.example.automation.WebViewAutomationEngine
+import com.example.data.CloudActivationResult
+import com.example.data.CloudLicense
+import com.example.data.LicenseRepository
 import com.example.data.LocalAccountStore
 import com.example.data.TelegramConfigRepository
 import com.example.extensions.ExtensionManager
@@ -27,6 +32,10 @@ import com.example.model.Country2Fa
 import com.example.model.RunnerTabUiState
 import com.example.model.SavedAccountRecord
 import com.example.model.TelegramChannelConfig
+import com.example.model.UiState
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +45,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -47,11 +58,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
     val deviceId: String,
     private val telegramConfigRepository: TelegramConfigRepository,
     private val localAccountStore: LocalAccountStore,
-    val extensionManager: ExtensionManager
+    val extensionManager: ExtensionManager,
+    val currentUser: AuthenticatedUser = AuthenticatedUser(),
+    private val licenseRepository: LicenseRepository? = null
 ) : ViewModel() {
 
     private val _activeTabIndex = MutableStateFlow(0)
@@ -98,6 +112,42 @@ class MainViewModel(
         )
     }
 
+    private val hasAdminDoc: StateFlow<Boolean> = (
+        licenseRepository?.observeAdminDocExists(currentUser.uid) ?: flowOf(false)
+        ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val isAdmin: StateFlow<Boolean> = hasAdminDoc
+        .map { docExists -> AdminAccessPolicy.isAuthorizedAdmin(currentUser, docExists) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = AdminAccessPolicy.isAuthorizedAdmin(currentUser, hasAdminDoc = false)
+        )
+
+    val issuedLicensesState: StateFlow<UiState<List<CloudLicense>>> = isAdmin
+        .flatMapLatest { admin ->
+            val repo = licenseRepository
+            if (!admin || repo == null) {
+                flowOf<UiState<List<CloudLicense>>>(UiState.Success(emptyList()))
+            } else {
+                repo.observeAllLicenses()
+                    .map<List<CloudLicense>, UiState<List<CloudLicense>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        emit(UiState.Error(rootError.localizedMessage ?: "Failed to load issued licenses"))
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = if (AdminAccessPolicy.isAuthorizedAdmin(currentUser)) UiState.Loading else UiState.Success(emptyList())
+        )
+
     val savedPassword: StateFlow<String> = localAccountStore.accountPassword
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
@@ -108,7 +158,7 @@ class MainViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
     val telegramConfig: StateFlow<TelegramChannelConfig> =
-        telegramConfigRepository.observeTelegramConfig("")
+        telegramConfigRepository.observeTelegramConfig(currentUser.uid)
             .catch { emit(TelegramChannelRepositoryFallback) }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TelegramChannelRepositoryFallback)
 
@@ -194,6 +244,9 @@ class MainViewModel(
         }
     }
 
+    private fun isCurrentlyAdmin(): Boolean =
+        isAdmin.value || AdminAccessPolicy.isAuthorizedAdmin(currentUser, hasAdminDoc.value)
+
     private fun evaluateLicenseRecord(
         record: StoredLicenseRecord,
         nowMs: Long = System.currentTimeMillis()
@@ -212,11 +265,80 @@ class MainViewModel(
     fun currentLicenseStatus(nowMs: Long = System.currentTimeMillis()): LicenseStatus =
         evaluateLicenseRecord(_activeLicenseRecord.value, nowMs)
 
-    fun generateLicenseKey(duration: LicenseDuration): String {
+    fun generateLicenseKey(
+        duration: LicenseDuration,
+        maxDevices: Int = 2,
+        note: String = ""
+    ): String {
+        if (!isCurrentlyAdmin()) {
+            _licenseNotice.value = "Admin access denied: verified Admin email required." to true
+            return ""
+        }
         val key = LicenseManager.generateKey(duration)
         _generatedLicenseKey.value = key
         _licenseNotice.value = "Generated ${duration.label} key: $key" to false
+        val repo = licenseRepository
+        if (repo != null && currentUser.isSignedIn) {
+            viewModelScope.launch {
+                val res = repo.createLicenseKey(
+                    keyCode = key,
+                    duration = duration,
+                    maxDevices = maxDevices,
+                    note = note,
+                    adminUid = currentUser.uid
+                )
+                res.onFailure { err ->
+                    _licenseNotice.value = "Generated local key ($key), cloud sync pending: ${err.localizedMessage ?: "error"}" to true
+                }
+            }
+        }
         return key
+    }
+
+    fun revokeCloudLicense(keyCode: String) {
+        if (!isCurrentlyAdmin()) {
+            _licenseNotice.value = "Admin access denied." to true
+            return
+        }
+        val repo = licenseRepository ?: return
+        viewModelScope.launch {
+            repo.revokeLicense(keyCode)
+                .onSuccess { _licenseNotice.value = "Revoked license $keyCode" to false }
+                .onFailure { err -> _licenseNotice.value = (err.localizedMessage ?: "Failed to revoke key") to true }
+        }
+    }
+
+    fun deleteCloudLicense(keyCode: String) {
+        if (!isCurrentlyAdmin()) {
+            _licenseNotice.value = "Admin access denied." to true
+            return
+        }
+        val repo = licenseRepository ?: return
+        viewModelScope.launch {
+            repo.deleteLicense(keyCode)
+                .onSuccess { _licenseNotice.value = "Deleted license $keyCode" to false }
+                .onFailure { err -> _licenseNotice.value = (err.localizedMessage ?: "Failed to delete key") to true }
+        }
+    }
+
+    fun saveTelegramConfig(title: String, url: String, description: String, requireJoin: Boolean) {
+        if (!isCurrentlyAdmin()) {
+            _licenseNotice.value = "Admin access denied." to true
+            return
+        }
+        viewModelScope.launch {
+            telegramConfigRepository.saveTelegramConfig(
+                title = title,
+                url = url,
+                description = description,
+                requireJoinBeforeRun = requireJoin,
+                adminUid = currentUser.uid
+            ).onSuccess {
+                _licenseNotice.value = "Telegram channel config saved." to false
+            }.onFailure { err ->
+                _licenseNotice.value = (err.localizedMessage ?: "Failed to save Telegram config.") to true
+            }
+        }
     }
 
     fun activateLicenseKey(rawKey: String): Boolean {
@@ -251,6 +373,33 @@ class MainViewModel(
         appendTabLog(_activeTabIndex.value, "License activated: ${parsed.label} (${status.formatRemaining(nowMs)}).", isError = false)
         viewModelScope.launch {
             localAccountStore.saveActivatedLicense(normalized, firstActivated)
+            val repo = licenseRepository
+            if (repo != null && currentUser.isSignedIn) {
+                when (
+                    val cloudRes = repo.activateCloudLicense(
+                        normalizedKey = normalized,
+                        deviceId = deviceId,
+                        uid = currentUser.uid,
+                        email = currentUser.email,
+                        duration = parsed,
+                        nowMs = nowMs
+                    )
+                ) {
+                    is CloudActivationResult.Rejected -> {
+                        if (anyTabRunning.value) stopAllTabs()
+                        val currentHist = _activeLicenseRecord.value.history
+                        _activeLicenseRecord.value = StoredLicenseRecord(history = currentHist)
+                        localAccountStore.clearActivatedLicense()
+                        _licenseNotice.value = cloudRes.reason to true
+                        appendTabLog(_activeTabIndex.value, cloudRes.reason, isError = true)
+                    }
+                    is CloudActivationResult.Activated -> {
+                        _licenseNotice.value = "Activated & verified ${parsed.label} license (${status.formatRemaining()})." to false
+                    }
+                    is CloudActivationResult.NotFoundInCloud,
+                    is CloudActivationResult.CloudUnavailable -> Unit
+                }
+            }
         }
         return true
     }
@@ -590,14 +739,19 @@ class MainViewModel(
             return "DEV-$hex"
         }
 
-        fun provideFactory(context: Context): ViewModelProvider.Factory = viewModelFactory {
+        fun provideFactory(
+            context: Context,
+            currentUser: AuthenticatedUser = AuthenticatedUser()
+        ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 val appContext = context.applicationContext
                 MainViewModel(
                     deviceId = resolveDeviceId(appContext),
                     telegramConfigRepository = TelegramConfigRepository(appContext),
                     localAccountStore = LocalAccountStore(appContext),
-                    extensionManager = ExtensionManager.getInstance(appContext)
+                    extensionManager = ExtensionManager.getInstance(appContext),
+                    currentUser = currentUser,
+                    licenseRepository = LicenseRepository(appContext)
                 )
             }
         }
